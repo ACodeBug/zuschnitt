@@ -1,0 +1,603 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1920, height=1080, initial-scale=1.0" />
+  <title>3D Multi-Cube Bass Visualizer v7</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #000000;
+      font-family: 'Segoe UI', system-ui, sans-serif;
+    }
+    canvas { display: block; width: 100%; height: 100%; }
+    #hint {
+      position: fixed;
+      bottom: 24px;
+      left: 24px;
+      color: rgba(255, 216, 117, 0.88);
+      font-size: 16px;
+      letter-spacing: 0.08em;
+      z-index: 10;
+      transition: opacity 0.6s ease;
+    }
+    #hud {
+      position: fixed;
+      top: 18px;
+      right: 22px;
+      color: rgba(255, 255, 255, 0.78);
+      font-size: 13px;
+      letter-spacing: 0.06em;
+      z-index: 10;
+      background: rgba(0, 0, 0, 0.55);
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+</head>
+<body>
+  <div id="hud">Bass: 0% · Lautstärke: 0% · Auto-Beat · Gain: 2.4x · Modus: Zentrum · Grad: 1</div>
+  <div id="hint">[X] Modus · [A] Audio · [+/-] Gain · [G] Gradient · [Space] Kick · [H] Hinweis</div>
+
+  <script>
+    const hudEl = document.getElementById('hud');
+    const hintEl = document.getElementById('hint');
+
+    const MODES = ['Zentrum', 'Orbit', 'Equalizer', 'Flug', 'Großer Block'];
+    let modeIndex = 0;
+
+    const GRADIENT_PRESETS = [
+      ['#ffbe0b', '#fb5607', '#ff006e'],
+      ['#00f5d4', '#00bbf9', '#9b5de5'],
+      ['#ffd166', '#ef476f', '#118ab2'],
+      ['#f8f9fa', '#ffd875', '#ff9f1c'],
+    ];
+    let presetIndex = 0;
+
+    function createGradientTexture(colors, angleShift = 0) {
+      const c = document.createElement('canvas');
+      c.width = 256; c.height = 256;
+      const g = c.getContext('2d');
+      const grad = g.createLinearGradient(
+        128 - Math.cos(angleShift) * 128, 128 - Math.sin(angleShift) * 128,
+        128 + Math.cos(angleShift) * 128, 128 + Math.sin(angleShift) * 128
+      );
+      grad.addColorStop(0, colors[0]);
+      grad.addColorStop(0.5, colors[1]);
+      grad.addColorStop(1, colors[2]);
+      g.fillStyle = grad;
+      g.fillRect(0, 0, 256, 256);
+      const tex = new THREE.CanvasTexture(c);
+      tex.needsUpdate = true;
+      return tex;
+    }
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 120);
+    camera.position.set(0, 1.4, 9.2);
+    camera.lookAt(0, 0, 0);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setClearColor(0x000000, 1);
+    document.body.appendChild(renderer.domElement);
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    const ambient = new THREE.AmbientLight(0xffffff, 0.75);
+    scene.add(ambient);
+    const keyLight = new THREE.PointLight(0xffd875, 2.8, 35);
+    keyLight.position.set(5, 6, 6);
+    scene.add(keyLight);
+    const rimLight = new THREE.PointLight(0x52e5ff, 2.2, 35);
+    rimLight.position.set(-6, -3, -4);
+    scene.add(rimLight);
+
+    function easeInOutCubic(t) {
+      return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+    }
+    function pingPongEase(progress) {
+      const p = ((progress % 2) + 2) % 2;
+      const linear = p <= 1 ? p : 2 - p;
+      return (easeInOutCubic(linear) * 2) - 1;
+    }
+
+    // --- Hintergrund-Kreise + Trails ---
+    const bgRingsGroup = new THREE.Group();
+    bgRingsGroup.position.set(0, 0, -6.5);
+    scene.add(bgRingsGroup);
+
+    const MAX_RING_TRAILS = 24;
+    const ringTrails = [];
+
+    function spawnRingTrail(radius, colorHex, alpha) {
+      if (ringTrails.length >= MAX_RING_TRAILS) {
+        const oldest = ringTrails.shift();
+        bgRingsGroup.remove(oldest.mesh);
+        oldest.mesh.geometry.dispose();
+        oldest.mat.dispose();
+      }
+      const geo = new THREE.RingGeometry(Math.max(0.05, radius - 0.035), radius + 0.035, 96);
+      const mat = new THREE.MeshBasicMaterial({
+        color: colorHex, transparent: true, opacity: alpha, side: THREE.DoubleSide, depthWrite: false
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      bgRingsGroup.add(mesh);
+      ringTrails.push({ mesh, mat, age: 0, maxAge: 0.72, startOpacity: alpha });
+    }
+
+    const pulseRings = [0, 1, 2].map((i) => {
+      const baseRadius = 1.35 + i * 0.45;
+      const geo = new THREE.RingGeometry(baseRadius - 0.045, baseRadius + 0.045, 96);
+      const colorHex = i % 2 === 0 ? 0xffd875 : 0x52e5ff;
+      const mat = new THREE.MeshBasicMaterial({
+        color: colorHex, transparent: true, opacity: 0.55, side: THREE.DoubleSide, depthWrite: false
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      bgRingsGroup.add(mesh);
+      return { mesh, mat, colorHex, baseRadius, active: false, progress: 0, duration: 0.85 + i * 0.14, maxScale: 2.2 + i * 0.35, trailTimer: 0 };
+    });
+
+    function triggerRingExpansion(bassStrength) {
+      const ring = pulseRings.find((r) => !r.active) || pulseRings[0];
+      ring.active = true;
+      ring.progress = 0;
+      ring.maxScale = 1.9 + bassStrength * 1.45;
+      ring.trailTimer = 0;
+    }
+
+    // --- Sichtbarer Equalizer-Boden (Modus 2) ---
+    const FLOOR_Y = -2.4;
+    const eqFloorGroup = new THREE.Group();
+    const floorGeo = new THREE.BoxGeometry(9.6, 0.08, 1.8);
+    const floorMat = new THREE.MeshBasicMaterial({ color: 0xffd875, transparent: true, opacity: 0 });
+    const floorMesh = new THREE.Mesh(floorGeo, floorMat);
+    floorMesh.position.set(0, FLOOR_Y - 0.42, 0);
+    eqFloorGroup.add(floorMesh);
+
+    const floorEdges = new THREE.LineSegments(
+      new THREE.EdgesGeometry(floorGeo),
+      new THREE.LineBasicMaterial({ color: 0x52e5ff, transparent: true, opacity: 0 })
+    );
+    floorEdges.position.copy(floorMesh.position);
+    eqFloorGroup.add(floorEdges);
+    scene.add(eqFloorGroup);
+
+    const extraEqBlocks = [];
+    const extraGeo = new THREE.BoxGeometry(0.68, 0.32, 0.68);
+    function spawnExtraEqBlock(x, y, colorHex) {
+      const mat = new THREE.MeshStandardMaterial({
+        color: colorHex, emissive: colorHex, emissiveIntensity: 0.85, transparent: true, opacity: 0.95
+      });
+      const mesh = new THREE.Mesh(extraGeo, mat);
+      mesh.position.set(x, y, 0);
+      scene.add(mesh);
+      extraEqBlocks.push({ mesh, mat, age: 0, maxAge: 0.55, velY: 2.2 + Math.random() * 2.5 });
+    }
+
+    // --- Großer Kern-Block im Zentrum (Modus 4) ---
+    const bigBlockGeo = new THREE.BoxGeometry(2.55, 2.55, 2.55);
+    const bigBlockMat = new THREE.MeshStandardMaterial({
+      color: 0x101018, emissive: 0xffb82e, emissiveIntensity: 0.35, metalness: 0.85, roughness: 0.18
+    });
+    const bigBlockMesh = new THREE.Mesh(bigBlockGeo, bigBlockMat);
+    bigBlockMesh.add(new THREE.LineSegments(
+      new THREE.EdgesGeometry(bigBlockGeo),
+      new THREE.LineBasicMaterial({ color: 0xffe082, transparent: true, opacity: 0.95 })
+    ));
+    bigBlockMesh.scale.setScalar(0);
+    bigBlockMesh.visible = false;
+    scene.add(bigBlockMesh);
+    let bigBlockScale = 0;
+
+    // --- 9 Cubes ---
+    const cluster = new THREE.Group();
+    scene.add(cluster);
+
+    const axes = [
+      new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1),
+      new THREE.Vector3(1, 1, 0).normalize(), new THREE.Vector3(0, 1, -1).normalize(),
+      new THREE.Vector3(-1, 0.5, 0.5).normalize(), new THREE.Vector3(0.6, -1, 0.4).normalize(),
+      new THREE.Vector3(-0.5, -0.5, 1).normalize(), new THREE.Vector3(0.8, 0.2, -0.6).normalize(),
+    ];
+
+    let gradTexture = createGradientTexture(GRADIENT_PRESETS[presetIndex], 0);
+    const gradientCubes = [];
+
+    const cubes = axes.map((axis, i) => {
+      const size = 0.74;
+      const geo = new THREE.BoxGeometry(size, size, size);
+      const hasGradient = i % 2 === 0;
+      const mat = hasGradient
+        ? new THREE.MeshStandardMaterial({ map: gradTexture, emissive: 0x222222, emissiveIntensity: 0.4, metalness: 0.35, roughness: 0.3 })
+        : new THREE.MeshStandardMaterial({ color: 0x14141f, emissive: i % 3 === 0 ? 0xffb82e : 0x2b6eff, emissiveIntensity: 0.45, metalness: 0.7, roughness: 0.22 });
+      if (hasGradient) gradientCubes.push(mat);
+
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.add(new THREE.LineSegments(
+        new THREE.EdgesGeometry(geo),
+        new THREE.LineBasicMaterial({ color: hasGradient ? 0xffffff : 0xffe082, transparent: true, opacity: 0.85 })
+      ));
+      cluster.add(mesh);
+
+      return {
+        mesh, mat, axis,
+        speed: 0.28 + Math.random() * 0.78,
+        amplitude: 0.7 + Math.random() * 0.85,
+        progress: Math.random() * 2,
+        kick: 0,
+        orbitAngle: (Math.PI * 2 * i) / axes.length,
+        orbitRadius: 3.1,
+        pulsePhase: Math.random() * Math.PI * 2,
+        pulseSpeed: 1.8 + Math.random() * 2.8,
+        selfSpinX: (Math.random() - 0.5) * 1.4,
+        selfSpinY: (Math.random() - 0.5) * 1.6,
+        selfSpinZ: (Math.random() - 0.5) * 0.9,
+        eqX: (i - 4) * 1.0,
+        eqLevel: 0.3,
+        flyPhaseX: Math.random() * 10,
+        flyPhaseY: Math.random() * 10,
+        flyPhaseZ: Math.random() * 10,
+        flySpeed: 0.45 + Math.random() * 0.65,
+        trailTimer: 0
+      };
+    });
+
+    // --- Cube-Bewegungspfade (Modus 3) ---
+    const MAX_CUBE_TRAILS = 65;
+    const cubeTrails = [];
+    const trailGeo = new THREE.BoxGeometry(0.42, 0.42, 0.42);
+    const tmpWorld = new THREE.Vector3();
+
+    function spawnCubeTrail(cube) {
+      if (cubeTrails.length >= MAX_CUBE_TRAILS) {
+        const old = cubeTrails.shift();
+        scene.remove(old.mesh);
+        old.mat.dispose();
+      }
+      cube.mesh.getWorldPosition(tmpWorld);
+      const hex = GRADIENT_PRESETS[presetIndex][Math.floor(Math.random() * 3)];
+      const mat = new THREE.MeshBasicMaterial({ color: hex, transparent: true, opacity: 0.55, wireframe: true });
+      const mesh = new THREE.Mesh(trailGeo, mat);
+      mesh.position.copy(tmpWorld);
+      mesh.rotation.copy(cube.mesh.rotation);
+      scene.add(mesh);
+      cubeTrails.push({ mesh, mat, age: 0, maxAge: 0.55 });
+    }
+
+    // --- Partikel ---
+    const MAX_PARTICLES = 1600;
+    const pPositions = new Float32Array(MAX_PARTICLES * 3);
+    const pColors = new Float32Array(MAX_PARTICLES * 3);
+    const pVel = Array.from({ length: MAX_PARTICLES }, () => new THREE.Vector3());
+    const pLife = new Float32Array(MAX_PARTICLES);
+    let pCursor = 0;
+
+    const pGeo = new THREE.BufferGeometry();
+    pGeo.setAttribute('position', new THREE.BufferAttribute(pPositions, 3));
+    pGeo.setAttribute('color', new THREE.BufferAttribute(pColors, 3));
+    scene.add(new THREE.Points(pGeo, new THREE.PointsMaterial({
+      size: 0.13, vertexColors: true, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false
+    })));
+
+    function spawnFromCube(cubeMesh, count = 10) {
+      cubeMesh.getWorldPosition(tmpWorld);
+      const palette = GRADIENT_PRESETS[presetIndex].map((hex) => new THREE.Color(hex));
+      for (let i = 0; i < count; i++) {
+        const idx = pCursor % MAX_PARTICLES; pCursor++;
+        pPositions[idx * 3] = tmpWorld.x + (Math.random() - 0.5) * 0.5;
+        pPositions[idx * 3 + 1] = tmpWorld.y + (Math.random() - 0.5) * 0.5;
+        pPositions[idx * 3 + 2] = tmpWorld.z + (Math.random() - 0.5) * 0.5;
+        pVel[idx].set(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize().multiplyScalar(2.2 + Math.random() * 4.5);
+        pLife[idx] = 1.0;
+        const col = palette[Math.floor(Math.random() * palette.length)];
+        pColors[idx * 3] = col.r; pColors[idx * 3 + 1] = col.g; pColors[idx * 3 + 2] = col.b;
+      }
+    }
+
+    // --- Audio mit Silence-Hold, Gain & Auto-Recovery ---
+    let audioCtx = null, analyser = null, freqData = null, audioTrack = null;
+    let usingLiveAudio = false, manualKick = 0, lastKickTime = 0;
+    let heldBass = 0, heldLoudness = 0, silenceTimer = 0;
+    let rawMax = 0;
+    let audioGain = 2.4;
+
+    async function enableLiveAudio() {
+      try {
+        if (audioCtx && audioCtx.state === 'suspended') {
+          await audioCtx.resume();
+          usingLiveAudio = true;
+          hintEl.textContent = 'Live-Audio fortgesetzt · [X] Modus · [+/-] Gain · [G] Gradient · [H] Hinweis';
+          return;
+        }
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+        });
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const src = audioCtx.createMediaStreamSource(stream);
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.75;
+        src.connect(analyser);
+        freqData = new Uint8Array(analyser.frequencyBinCount);
+        audioTrack = stream.getAudioTracks()[0] || null;
+        usingLiveAudio = true;
+        if (audioTrack) {
+          audioTrack.onended = () => {
+            usingLiveAudio = false;
+            hintEl.textContent = 'Audio-Track beendet (Fallback Auto-Beat) · [A] neu starten';
+          };
+        }
+        hintEl.textContent = 'Live-Audio aktiv · [X] Modus · [+/-] Gain · [G] Gradient · [H] Hinweis';
+      } catch (err) {
+        usingLiveAudio = false;
+        hintEl.textContent = 'Audio-Fehler (Fallback Auto-Beat) · [A] erneut versuchen';
+      }
+    }
+
+    function cycleGradient(shiftOnly = false) {
+      if (!shiftOnly) presetIndex = (presetIndex + 1) % GRADIENT_PRESETS.length;
+      const angle = (performance.now() * 0.0004) % (Math.PI * 2);
+      const nextTex = createGradientTexture(GRADIENT_PRESETS[presetIndex], angle);
+      gradientCubes.forEach((m) => { if (m.map) m.map.dispose(); m.map = nextTex; m.needsUpdate = true; });
+      gradTexture = nextTex;
+    }
+
+    window.addEventListener('keydown', (e) => {
+      const k = e.key.toLowerCase();
+      if (k === 'x') {
+        const prevMode = modeIndex;
+        modeIndex = (modeIndex + 1) % MODES.length;
+        cubes.forEach((c) => {
+          c.pulsePhase = Math.random() * Math.PI * 2;
+          c.pulseSpeed = 1.6 + Math.random() * 3.0;
+          if (prevMode === 4 && modeIndex === 0) {
+            c.mesh.visible = true;
+            c.mesh.position.set(0, 0, 0);
+          }
+        });
+      }
+      if (k === 'a') enableLiveAudio();
+      if (k === 'g') cycleGradient(false);
+      if (e.key === '+' || e.key === '=') audioGain = Math.min(8.0, +(audioGain + 0.4).toFixed(1));
+      if (e.key === '-' || e.key === '_') audioGain = Math.max(0.4, +(audioGain - 0.4).toFixed(1));
+      if (e.code === 'Space') manualKick = 1.0;
+      if (k === 'h') hintEl.style.opacity = hintEl.style.opacity === '0' ? '1' : '0';
+    });
+
+    let lastTime = performance.now(), lastGradShift = 0, globalOrbitAngle = 0;
+    const targetPos = new THREE.Vector3();
+
+    function animate(now) {
+      requestAnimationFrame(animate);
+      const dt = Math.min((now - lastTime) / 1000, 0.05);
+      lastTime = now;
+
+      let bass = 0, loudness = 0;
+
+      if (usingLiveAudio && analyser && audioCtx) {
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(() => {});
+        }
+        if (audioTrack && audioTrack.readyState !== 'live') {
+          usingLiveAudio = false;
+        } else {
+          analyser.getByteFrequencyData(freqData);
+
+          rawMax = 0;
+          let bSum = 0, aSum = 0;
+          for (let i = 0; i < freqData.length; i++) {
+            if (freqData[i] > rawMax) rawMax = freqData[i];
+          }
+          for (let i = 0; i < 8; i++) bSum += freqData[i];
+          for (let i = 0; i < 64; i++) aSum += freqData[i];
+
+          bass = Math.min(1, (bSum / 8 / 255) * audioGain);
+          loudness = Math.min(1, (aSum / 64 / 255) * audioGain);
+
+          if (bass < 0.02 && loudness < 0.02) {
+            silenceTimer += dt;
+            if (silenceTimer < 0.22) {
+              bass = heldBass * 0.88;
+              loudness = heldLoudness * 0.88;
+            }
+          } else {
+            silenceTimer = 0;
+            heldBass = bass;
+            heldLoudness = loudness;
+          }
+        }
+      }
+
+      if (!usingLiveAudio) {
+        rawMax = 0;
+        const t = now / 1000;
+        const beatPhase = (t % (60 / 124)) / (60 / 124);
+        bass = Math.pow(1 - beatPhase, 3.2) * 0.85;
+        loudness = 0.35 + Math.sin(t * 0.8) * 0.2 + bass * 0.35;
+      }
+
+      if (manualKick > 0) {
+        bass = Math.max(bass, manualKick);
+        loudness = Math.max(loudness, manualKick * 0.85);
+        manualKick = Math.max(0, manualKick - dt * 3.5);
+      }
+
+      if (loudness > 0.45 && now - lastGradShift > 450) {
+        lastGradShift = now;
+        cycleGradient(true);
+      }
+
+      if (bass > 0.42 && (now - lastKickTime) > 190) {
+        lastKickTime = now;
+        triggerRingExpansion(bass);
+        cubes.forEach((c, idx) => {
+          c.kick = Math.min(1.1, c.kick + 0.45);
+          if (modeIndex !== 4) spawnFromCube(c.mesh, 8);
+          if (modeIndex === 2 && idx % 2 === 0) {
+            const hex = GRADIENT_PRESETS[presetIndex][idx % 3];
+            spawnExtraEqBlock(c.eqX, FLOOR_Y + c.eqLevel * 2.1, hex);
+          }
+        });
+      }
+
+      for (const r of pulseRings) {
+        if (!r.active) { r.mesh.scale.set(1, 1, 1); r.mat.opacity = 0.12 + loudness * 0.15; continue; }
+        r.progress += dt / r.duration;
+        if (r.progress >= 1) { r.active = false; r.progress = 0; r.mesh.scale.set(1, 1, 1); continue; }
+        const eased = easeInOutCubic(r.progress);
+        const scale = 1 + eased * (r.maxScale - 1);
+        r.mesh.scale.set(scale, scale, 1);
+        r.mat.opacity = (1 - r.progress) * (0.45 + loudness * 0.4);
+        r.trailTimer += dt;
+        if (r.trailTimer >= 0.065) { r.trailTimer = 0; spawnRingTrail(r.baseRadius * scale, r.colorHex, (1 - r.progress) * 0.35); }
+      }
+      for (let i = ringTrails.length - 1; i >= 0; i--) {
+        const t = ringTrails[i]; t.age += dt; const p = t.age / t.maxAge;
+        if (p >= 1) { bgRingsGroup.remove(t.mesh); t.mesh.geometry.dispose(); t.mat.dispose(); ringTrails.splice(i, 1); continue; }
+        t.mat.opacity = t.startOpacity * (1 - easeInOutCubic(p));
+        const ex = 1 + p * 0.08; t.mesh.scale.set(ex, ex, 1);
+      }
+
+      const targetFloorOp = modeIndex === 2 ? 0.25 : 0;
+      floorMat.opacity += (targetFloorOp - floorMat.opacity) * Math.min(1, dt * 6);
+      floorEdges.material.opacity += ((modeIndex === 2 ? 0.9 : 0) - floorEdges.material.opacity) * Math.min(1, dt * 6);
+
+      const targetBigScale = modeIndex === 4 ? (1 + bass * 0.22) : 0;
+      bigBlockScale += (targetBigScale - bigBlockScale) * Math.min(1, dt * 4.5);
+      if (bigBlockScale > 0.02) {
+        bigBlockMesh.visible = true;
+        bigBlockMesh.scale.setScalar(bigBlockScale);
+        bigBlockMesh.rotation.y += dt * (0.45 + loudness * 0.6);
+        bigBlockMesh.rotation.x += dt * 0.25;
+        bigBlockMat.emissiveIntensity = 0.28 + bass * 1.1;
+      } else {
+        bigBlockMesh.visible = false;
+      }
+
+      if (modeIndex === 2 || modeIndex === 4) {
+        cluster.rotation.y += (0 - cluster.rotation.y) * Math.min(1, dt * 4);
+      } else {
+        cluster.rotation.y += dt * (0.22 + loudness * 0.45) * (modeIndex === 1 ? 0.15 : 1);
+      }
+
+      globalOrbitAngle -= dt * (0.65 + loudness * 0.45);
+      const tSec = now / 1000;
+
+      for (let i = 0; i < cubes.length; i++) {
+        const c = cubes[i];
+        c.progress += dt * (c.speed + bass * 0.35);
+        c.kick *= Math.pow(0.06, dt);
+        c.pulsePhase += dt * c.pulseSpeed;
+        const pulse = (Math.sin(c.pulsePhase) * 0.5 + 0.5) * 0.42;
+
+        if (modeIndex === 0) {
+          c.mesh.visible = true;
+          const eased = pingPongEase(c.progress);
+          const offset = eased * c.amplitude + (Math.sign(eased || 1) * c.kick * 0.4);
+          targetPos.copy(c.axis).multiplyScalar(offset);
+        } else if (modeIndex === 1) {
+          c.mesh.visible = true;
+          const ang = c.orbitAngle + globalOrbitAngle;
+          const r = c.orbitRadius + bass * 0.35;
+          targetPos.set(Math.cos(ang) * r, Math.sin(ang) * r, Math.sin(ang * 2) * 0.25);
+        } else if (modeIndex === 2) {
+          c.mesh.visible = true;
+          let band = 0;
+          if (usingLiveAudio && freqData) {
+            const binStart = Math.floor(i * 4);
+            band = Math.min(1, ((freqData[binStart] + freqData[binStart + 1]) / 2 / 255) * audioGain);
+          } else {
+            band = Math.max(0.1, bass * (1 - Math.abs(i - 4) * 0.12) + Math.sin(tSec * 4 + i) * 0.2 + 0.25);
+          }
+          c.eqLevel += (band - c.eqLevel) * Math.min(1, dt * 12);
+          const barHeight = Math.max(0.45, 0.45 + c.eqLevel * 4.2);
+          targetPos.set(c.eqX, FLOOR_Y + (barHeight * 0.36) - 0.35, 0);
+          c.mesh.scale.set(0.95, barHeight, 0.95);
+        } else if (modeIndex === 3) {
+          c.mesh.visible = true;
+          targetPos.set(
+            Math.sin(tSec * c.flySpeed + c.flyPhaseX) * 4.2,
+            Math.cos(tSec * c.flySpeed * 0.85 + c.flyPhaseY) * 2.5,
+            Math.sin(tSec * c.flySpeed * 0.7 + c.flyPhaseZ) * 2.2
+          );
+          c.trailTimer += dt;
+          if (c.trailTimer >= 0.055) { c.trailTimer = 0; spawnCubeTrail(c); }
+        } else {
+          targetPos.set(0, 0, 0);
+          if (c.mesh.position.length() < 0.42 && bigBlockScale > 0.35) {
+            c.mesh.visible = false;
+          }
+        }
+
+        c.mesh.position.lerp(targetPos, Math.min(1, dt * (modeIndex === 4 ? 4.8 : 3.8)));
+
+        if (modeIndex === 2) {
+          c.mesh.rotation.x += (0 - c.mesh.rotation.x) * Math.min(1, dt * 8);
+          c.mesh.rotation.y += (0 - c.mesh.rotation.y) * Math.min(1, dt * 8);
+          c.mesh.rotation.z += (0 - c.mesh.rotation.z) * Math.min(1, dt * 8);
+        } else if (modeIndex === 4) {
+          c.mesh.rotation.x += dt * 1.6;
+          c.mesh.rotation.y += dt * 1.8;
+          c.mesh.scale.setScalar(Math.max(0.15, 0.85));
+        } else {
+          c.mesh.rotation.x += dt * (c.selfSpinX + c.speed * (0.35 + loudness * 0.4));
+          c.mesh.rotation.y += dt * (c.selfSpinY + c.speed * (0.45 + loudness * 0.4));
+          c.mesh.rotation.z += dt * c.selfSpinZ;
+          c.mesh.scale.setScalar(1 + loudness * 0.18 + (modeIndex === 1 ? pulse : 0));
+        }
+        c.mat.emissiveIntensity = 0.25 + loudness * 0.75 + (modeIndex === 1 ? pulse * 0.5 : 0);
+      }
+
+      for (let i = extraEqBlocks.length - 1; i >= 0; i--) {
+        const b = extraEqBlocks[i]; b.age += dt; const p = b.age / b.maxAge;
+        if (p >= 1) { scene.remove(b.mesh); b.mat.dispose(); extraEqBlocks.splice(i, 1); continue; }
+        b.mesh.position.y += b.velY * dt;
+        b.velY *= Math.pow(0.18, dt);
+        b.mat.opacity = 1 - easeInOutCubic(p);
+      }
+
+      for (let i = cubeTrails.length - 1; i >= 0; i--) {
+        const tr = cubeTrails[i]; tr.age += dt; const p = tr.age / tr.maxAge;
+        if (p >= 1) { scene.remove(tr.mesh); tr.mat.dispose(); cubeTrails.splice(i, 1); continue; }
+        tr.mat.opacity = 0.55 * (1 - easeInOutCubic(p));
+        tr.mesh.scale.setScalar(1 - p * 0.35);
+      }
+
+      keyLight.intensity = 1.8 + loudness * 3.5;
+      ambient.intensity = 0.5 + loudness * 0.6;
+
+      for (let i = 0; i < MAX_PARTICLES; i++) {
+        if (pLife[i] <= 0) { pPositions[i * 3 + 1] = -999; continue; }
+        pLife[i] -= dt * 1.15;
+        pPositions[i * 3] += pVel[i].x * dt;
+        pPositions[i * 3 + 1] += pVel[i].y * dt;
+        pPositions[i * 3 + 2] += pVel[i].z * dt;
+        pVel[i].multiplyScalar(Math.pow(0.25, dt));
+        pColors[i * 3] *= 0.985; pColors[i * 3 + 1] *= 0.985; pColors[i * 3 + 2] *= 0.985;
+      }
+      pGeo.attributes.position.needsUpdate = true;
+      pGeo.attributes.color.needsUpdate = true;
+
+      const srcLabel = usingLiveAudio
+        ? `Mic(${audioCtx ? audioCtx.state : '?'} · Peak:${rawMax})`
+        : 'Auto-Beat';
+
+      hudEl.textContent = `Bass: ${Math.round(bass * 100)}% · Lautstärke: ${Math.round(loudness * 100)}% · ${srcLabel} · Gain: ${audioGain.toFixed(1)}x · Modus: ${MODES[modeIndex]} · Grad: ${presetIndex + 1}`;
+      renderer.render(scene, camera);
+    }
+
+    requestAnimationFrame(animate);
+  </script>
+</body>
+</html>
